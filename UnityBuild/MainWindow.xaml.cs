@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Text.Json;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -15,22 +16,94 @@ namespace UnityBuild
 {
     public partial class MainWindow : Window
     {
-        public MainWindow()
+        private const string DefaultVersion = "1.0.0";
+        private readonly string _lastOutputFile;
+        private readonly string _lastBuildFile;
+        private sealed record BuildSettings(string? UnityVersion, string? ProjectPath, string? BuildName, string? BuildType);
+        private string _scannedOutput = "";
+        private string _suggestion = DefaultVersion;
+        private Task _scan = Task.CompletedTask;
+        private int _scanId;
+
+        public MainWindow() : this(Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "UnityBuild", "last-output.txt"))
+        {
+        }
+
+        internal MainWindow(string lastOutputFile)
         {
             InitializeComponent();
+            _lastOutputFile = lastOutputFile;
+            _lastBuildFile = Path.Combine(Path.GetDirectoryName(lastOutputFile)!, "last-build.json");
 
             UnityVersionCombo.ItemsSource = GetUnityVersions();
 
-            // Optional: auto-select newest version
-            if (UnityVersionCombo.Items.Count > 0)
+            RestoreBuildSettings();
+            Closed += (_, _) => SaveBuildSettings();
+
+            VersionBox.Text = DefaultVersion;
+            BuildOutputBox.LostFocus += (_, _) => ScanOutput();
+            BuildOutputBox.KeyDown += (_, e) =>
+            {
+                if (e.Key == System.Windows.Input.Key.Enter) ScanOutput(force: true);
+            };
+            try
+            {
+                if (File.Exists(_lastOutputFile))
+                {
+                    BuildOutputBox.Text = File.ReadAllText(_lastOutputFile).Trim();
+                    ScanOutput();
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Debug.WriteLine(ex.Message);
+            }
+        }
+
+        private string SelectedBuildType =>
+            (BuildTypeCombo.SelectedItem as ComboBoxItem)?.Content as string ?? "release";
+
+        private void RestoreBuildSettings()
+        {
+            BuildSettings? settings = null;
+            try
+            {
+                if (File.Exists(_lastBuildFile))
+                    settings = JsonSerializer.Deserialize<BuildSettings>(File.ReadAllText(_lastBuildFile));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+            {
+                Debug.WriteLine(ex.Message);
+            }
+
+            if (settings?.UnityVersion is string editor && UnityVersionCombo.Items.Contains(editor))
+                UnityVersionCombo.SelectedItem = editor;
+            else if (UnityVersionCombo.Items.Count > 0)
                 UnityVersionCombo.SelectedIndex = 0;
 
-            // Optional defaults
-            if (string.IsNullOrWhiteSpace(BuildNameBox.Text))
-                BuildNameBox.Text = "MyGame";
+            ProjectPathBox.Text = settings?.ProjectPath ?? "";
+            BuildNameBox.Text = settings?.BuildName ?? "The Last Of Cats";
+            var type = BuildTypeCombo.Items.OfType<ComboBoxItem>()
+                .FirstOrDefault(item => Equals(item.Content, settings?.BuildType));
+            if (type != null) BuildTypeCombo.SelectedItem = type;
+        }
 
-            if (string.IsNullOrWhiteSpace(VersionBox.Text))
-                VersionBox.Text = "1.0.0";
+        private void SaveBuildSettings()
+        {
+            // Only remember the reusable inputs. Version is scanned and maintenance is opt-in.
+            var settings = new BuildSettings(UnityVersionCombo.SelectedItem as string,
+                ProjectPathBox.Text, BuildNameBox.Text, SelectedBuildType);
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(_lastBuildFile)!);
+                File.WriteAllText(_lastBuildFile, JsonSerializer.Serialize(settings));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Debug.WriteLine(ex.Message);
+            }
         }
 
         private ObservableCollection<string> GetUnityVersions()
@@ -57,17 +130,58 @@ namespace UnityBuild
         {
             var dlg = new Forms.FolderBrowserDialog();
             if (dlg.ShowDialog() == Forms.DialogResult.OK)
+            {
                 BuildOutputBox.Text = dlg.SelectedPath;
+                ScanOutput(force: true);
+            }
+        }
+
+        private void ScanOutput(bool force = false)
+        {
+            string folder = BuildOutputBox.Text.Trim();
+            if (!force && folder == _scannedOutput) return;
+            _scannedOutput = folder;
+            _scan = SuggestVersionAsync(folder, ++_scanId);
+        }
+
+        private async Task SuggestVersionAsync(string folder, int id)
+        {
+            string before = VersionBox.Text;
+            string? next = null;
+            try
+            {
+                if (folder.Length != 0)
+                    next = await Task.Run(() => BuildVersionScanner.NextVersion(folder));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+            {
+                Debug.WriteLine(ex.Message);
+            }
+
+            // A later folder selection or a manual edit wins over a slow scan.
+            if (id != _scanId || BuildOutputBox.Text.Trim() != folder) return;
+            if (VersionBox.Text == before && (next != null || before == _suggestion))
+                VersionBox.Text = _suggestion = next ?? DefaultVersion;
+
+            try
+            {
+                if (folder.Length == 0 || !Directory.Exists(folder)) return;
+                Directory.CreateDirectory(Path.GetDirectoryName(_lastOutputFile)!);
+                File.WriteAllText(_lastOutputFile, folder);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Debug.WriteLine(ex.Message);
+            }
         }
 
         private async void Build_Click(object sender, RoutedEventArgs e)
         {
             string unityVersion = UnityVersionCombo.SelectedItem as string;
             string projectPath = ProjectPathBox.Text?.Trim();
-            string outputPath = BuildOutputBox.Text?.Trim();
+            string outputPath = BuildOutputBox.Text.Trim();
             string buildName = BuildNameBox.Text?.Trim();
-            string version = VersionBox.Text?.Trim();
-            string buildType = (BuildTypeCombo.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "release";
+            string buildType = SelectedBuildType;
 
             bool doDeleteSaves = DeleteSavesCheck.IsChecked == true;
             bool doResetScriptables = ResetScriptablesCheck.IsChecked == true;
@@ -91,11 +205,15 @@ namespace UnityBuild
                 BuildOutputBox.Text = outputPath;
             }
 
+            SaveBuildSettings();
+            // Wait for a pending paste/Browse scan, but don't rescan over a manual override.
+            ScanOutput();
+            await _scan;
+            if (BuildOutputBox.Text.Trim() != outputPath || !BuildButton.IsEnabled) return;
+            string version = RequestedVersion();
+
             if (string.IsNullOrWhiteSpace(buildName))
                 buildName = "MyGame";
-
-            if (string.IsNullOrWhiteSpace(version))
-                version = "1.0.0";
 
             // Keep build names filesystem-safe
             buildName = string.Concat(buildName.Select(ch => Path.GetInvalidFileNameChars().Contains(ch) ? '_' : ch));
@@ -169,6 +287,7 @@ namespace UnityBuild
                 }
             });
 
+            await RefreshAfterBuildAsync(exitCode, outputPath, version);
             BuildButton.IsEnabled = true;
             BuildProgressBar.Visibility = Visibility.Collapsed;
 
@@ -176,6 +295,18 @@ namespace UnityBuild
                 MessageBox.Show($"✅ Build completed!\nOutput folder:\n{outputPath}");
             else
                 MessageBox.Show($"⚠ Build finished with exit code {exitCode}.\nCheck Unity Editor.log for details.");
+        }
+
+        private string RequestedVersion() =>
+            string.IsNullOrWhiteSpace(VersionBox.Text) ? DefaultVersion : VersionBox.Text.Trim();
+
+        private Task RefreshAfterBuildAsync(int exitCode, string outputPath, string version)
+        {
+            if (exitCode != 0 || BuildOutputBox.Text.Trim() != outputPath || RequestedVersion() != version)
+                return Task.CompletedTask;
+
+            ScanOutput(force: true);
+            return _scan;
         }
 
         private void BrowseIconSource_Click(object sender, RoutedEventArgs e)
