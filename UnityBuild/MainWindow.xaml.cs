@@ -17,6 +17,7 @@ namespace UnityBuild
     public partial class MainWindow : Window
     {
         private const string DefaultVersion = "1.0.0";
+        private static readonly string CatsPublisher = Path.Combine(AppContext.BaseDirectory, "CatsPublisher.exe");
         private readonly string _lastOutputFile;
         private readonly string _lastBuildFile;
         private sealed record BuildSettings(string? UnityVersion, string? ProjectPath, string? BuildName, string? BuildType);
@@ -29,6 +30,50 @@ namespace UnityBuild
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "UnityBuild", "last-output.txt"))
         {
+            Loaded += ImportPublisherSettings;
+        }
+
+        private async void ImportPublisherSettings(object sender, RoutedEventArgs e)
+        {
+            Loaded -= ImportPublisherSettings;
+            var local = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "TheLastOfCats", "Delivery", "publisher.json");
+            if (File.Exists(local) || !File.Exists(Path.Combine(AppContext.BaseDirectory, "publisher.json")))
+                return;
+
+            // The publisher owns validation and storage. Never pass a code on the command line.
+            PublishCatsCheck.IsEnabled = false;
+            try
+            {
+                using var import = Process.Start(new ProcessStartInfo(CatsPublisher, "--import-settings")
+                    { UseShellExecute = false, CreateNoWindow = true });
+                if (import != null)
+                {
+                    await import.WaitForExitAsync();
+                    if (import.ExitCode == 0) return;
+                }
+            }
+            catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
+            {
+                Debug.WriteLine(ex.Message);
+            }
+            finally { PublishCatsCheck.IsEnabled = true; }
+            MessageBox.Show("Could not import publisher.json. Check the Build PC package or open CatsPublisher.exe to set up uploads manually.");
+        }
+
+        private static bool IsCatsProject(string? project)
+        {
+            if (string.IsNullOrWhiteSpace(project)) return false;
+            var file = Path.Combine(project, "ProjectSettings", "ProjectSettings.asset");
+            try
+            {
+                return File.Exists(file) && File.ReadLines(file).Any(line =>
+                    line.Trim() == "productGUID: e716f43654dc510409fb122b840b0161");
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return false;
+            }
         }
 
         internal MainWindow(string lastOutputFile)
@@ -186,9 +231,7 @@ namespace UnityBuild
             bool doDeleteSaves = DeleteSavesCheck.IsChecked == true;
             bool doResetScriptables = ResetScriptablesCheck.IsChecked == true;
             bool publish = PublishCatsCheck.IsChecked == true;
-            string publisher = Path.Combine(AppContext.BaseDirectory, "CatsPublisher.exe");
-            if (publish && (!File.Exists(publisher) ||
-                !File.Exists(Path.Combine(projectPath ?? "", "Tools", "BuildDelivery", "publish.py"))))
+            if (publish && (!File.Exists(CatsPublisher) || !IsCatsProject(projectPath)))
             {
                 MessageBox.Show("Select The Last of Cats project and put CatsPublisher.exe beside UnityBuild.exe, or uncheck Upload.");
                 return;
@@ -306,7 +349,7 @@ namespace UnityBuild
                 BuildButton.Content = "Uploading...";
                 try
                 {
-                    var start = new ProcessStartInfo(publisher) { UseShellExecute = false };
+                    var start = new ProcessStartInfo(CatsPublisher) { UseShellExecute = false };
                     start.ArgumentList.Add(Path.GetFullPath(folder));
                     using var upload = Process.Start(start) ?? throw new InvalidOperationException("Cannot start CatsPublisher.");
                     await upload.WaitForExitAsync();
