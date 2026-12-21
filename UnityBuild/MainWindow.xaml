@@ -3,7 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:Forms="clr-namespace:System.Windows.Forms;assembly=System.Windows.Forms"
         Title="Unity Build Tool"
-        Height="600" Width="700"
+        Height="675" Width="700"
         Background="#FF1E1E1E"
         WindowStartupLocation="CenterScreen">
 
@@ -199,7 +199,7 @@
                     </StackPanel>
 
                     <GroupBox Grid.Row="7"
-                              Header="Pre-build actions"
+                              Header="Build actions"
                               Margin="0,6,0,0"
                               BorderBrush="#FF3F3F3F"
                               Foreground="White">
@@ -209,6 +209,9 @@
                                       Margin="0,0,0,8"/>
                             <CheckBox x:Name="ResetScriptablesCheck"
                                       Content="Reset ScriptableObjects (from reset list asset)"/>
+                            <CheckBox x:Name="PublishCatsCheck" Margin="0,8,0,0" IsChecked="False"
+                                      Content="Upload The Last of Cats to Cloudflare after build"
+                                      ToolTip="Replaces the single build available to testers, including Development builds."/>
                         </StackPanel>
                     </GroupBox>
 

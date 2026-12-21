@@ -185,6 +185,18 @@ namespace UnityBuild
 
             bool doDeleteSaves = DeleteSavesCheck.IsChecked == true;
             bool doResetScriptables = ResetScriptablesCheck.IsChecked == true;
+            bool publish = PublishCatsCheck.IsChecked == true;
+            string publisher = Path.Combine(AppContext.BaseDirectory, "CatsPublisher.exe");
+            if (publish && (!File.Exists(publisher) ||
+                !File.Exists(Path.Combine(projectPath ?? "", "Tools", "BuildDelivery", "publish.py"))))
+            {
+                MessageBox.Show("Select The Last of Cats project and put CatsPublisher.exe beside UnityBuild.exe, or uncheck Upload.");
+                return;
+            }
+            if (publish && buildType == "development" &&
+                MessageBox.Show("Replace the build for ALL testers with a Development build? This includes debug controls.",
+                    "Publish development build", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No)
+                    != MessageBoxResult.Yes) return;
 
             if (string.IsNullOrWhiteSpace(unityVersion) || string.IsNullOrWhiteSpace(projectPath))
             {
@@ -287,12 +299,32 @@ namespace UnityBuild
                 }
             });
 
+            string uploadStatus = "";
+            if (publish && exitCode == 0)
+            {
+                var folder = Path.Combine(outputPath, $"v{version}" + (buildType == "development" ? "-development" : ""));
+                BuildButton.Content = "Uploading...";
+                try
+                {
+                    var start = new ProcessStartInfo(publisher) { UseShellExecute = false };
+                    start.ArgumentList.Add(Path.GetFullPath(folder));
+                    using var upload = Process.Start(start) ?? throw new InvalidOperationException("Cannot start CatsPublisher.");
+                    await upload.WaitForExitAsync();
+                    uploadStatus = upload.ExitCode == 0 ? "\nCloudflare upload verified." :
+                        "\nCloudflare upload cancelled or not verified. Retry with CatsPublisher.exe.";
+                }
+                catch (Exception ex)
+                {
+                    uploadStatus = "\nCloudflare upload failed: " + ex.Message;
+                }
+                finally { BuildButton.Content = "Build Game"; }
+            }
             await RefreshAfterBuildAsync(exitCode, outputPath, version);
             BuildButton.IsEnabled = true;
             BuildProgressBar.Visibility = Visibility.Collapsed;
 
             if (exitCode == 0)
-                MessageBox.Show($"✅ Build completed!\nOutput folder:\n{outputPath}");
+                MessageBox.Show($"Build completed!\nOutput folder:\n{outputPath}{uploadStatus}");
             else
                 MessageBox.Show($"⚠ Build finished with exit code {exitCode}.\nCheck Unity Editor.log for details.");
         }
